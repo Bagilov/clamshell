@@ -6,8 +6,9 @@ Commands:
     uninstall                   Remove helper, sudoers rule and CLI.
     on [--for SPAN] [--battery] [--darken]
                                 Disable sleep, with optional auto-restore.
-    off                         Restore normal sleep behaviour.
+    off [--no-sleep]            Restore normal sleep behaviour.
     status                      Show the current state and pending triggers.
+    diagnose [--json]           Read-only snapshot of what blocks sleep.
     battery                     Show battery level and the configured floor.
     update [--install]          Check for or install a newer release.
 """
@@ -35,6 +36,7 @@ from clamshell_core import (
     VERSION,
     ClamshellError,
     cancel_timer,
+    disable_sleep_verified,
     format_span,
     helper_toggle,
     parse_span,
@@ -45,12 +47,14 @@ from clamshell_core import (
     sleep_disabled,
     sleep_display,
 )
+from clamshell_diagnostics import as_json, collect, render
 from clamshell_privileged import (
     admin_shell,
     current_user,
     install_privileged,
     uninstall_command,
 )
+from clamshell_sleep import sleep_if_lid_shut
 from clamshell_update_cli import add_update_parser
 
 
@@ -113,16 +117,41 @@ def cmd_battery(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_off(_: argparse.Namespace) -> int:
+def cmd_off(args: argparse.Namespace) -> int:
     """Restore normal sleep behaviour and drop any pending trigger.
 
     Sleep is restored before the timer is cancelled. If the privileged call
     fails, the timer and state survive so the session can still be recovered;
     cancelling first would leave sleep disabled with nothing left to restore it.
+
+    A lifted ban does not wake macOS's lid logic: a lid that has not moved
+    since the session started keeps the machine awake until the next lid event.
+    So unless ``--no-sleep`` was given, and only when the lid is shut with no
+    external display attached, the command asks the system to sleep now — the
+    outcome closing the lid was supposed to produce.
     """
-    helper_toggle(False)
+    disable_sleep_verified()
     cancel_timer()
-    print("Sleep restored to normal behaviour.")
+    print("Sleep restored to normal behaviour (SleepDisabled verified 0).")
+    if args.sleep and sleep_if_lid_shut():
+        print("Lid is shut with no external display: asked macOS to sleep now.")
+    return 0
+
+
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    """Print what currently gates sleep: flag, holders, lid, watcher, installs.
+
+    ``--json`` emits the same report for tooling. The command reads only — no
+    helper calls, no state changes, no privileges — and is safe to run during
+    or after a session that behaved unexpectedly.
+    """
+    require_macos()
+    report = collect()
+    if getattr(args, "json", False):
+        print(json.dumps(as_json(report), sort_keys=True))
+    else:
+        # The verdict is the final line of the rendered report.
+        print(render(report))
     return 0
 
 
@@ -231,9 +260,15 @@ def helper_source() -> Path:
 
 
 def cmd_uninstall(_: argparse.Namespace) -> int:
-    """Remove the helper, sudoers rule, launcher and installed sources."""
-    cancel_timer()
+    """Remove the helper, sudoers rule, launcher and installed sources.
+
+    The privileged step runs first. It is what restores sleep, and it can be
+    cancelled at the administrator prompt; stopping the watcher before that would
+    leave sleep disabled with nothing scheduled to restore it.
+    """
+    require_macos()
     admin_shell(uninstall_command())
+    cancel_timer()
     shutil.rmtree(SUPPORT_DIR, ignore_errors=True)
     print("Clamshell removed. Normal sleep behaviour restored.")
     return 0
@@ -274,7 +309,23 @@ def build_parser() -> argparse.ArgumentParser:
     on.set_defaults(func=cmd_on)
 
     off = sub.add_parser("off", help="restore normal sleep behaviour")
-    off.set_defaults(func=cmd_off)
+    off.add_argument(
+        "--no-sleep",
+        dest="sleep",
+        action="store_false",
+        help="do not ask macOS to sleep after restoring, even with the lid shut",
+    )
+    off.set_defaults(func=cmd_off, sleep=True)
+
+    diagnose = sub.add_parser(
+        "diagnose", help="read-only snapshot of what blocks sleep right now"
+    )
+    diagnose.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON instead of text",
+    )
+    diagnose.set_defaults(func=cmd_diagnose)
 
     status = sub.add_parser("status", help="show current clamshell state")
     status.add_argument(

@@ -371,7 +371,8 @@ def test_reconcile_state_restores_sleep_when_the_deadline_passed(
     """A missed restore must not leave sleep disabled forever."""
     monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
     monkeypatch.setattr(core, "timer_job_running", lambda: False)
-    monkeypatch.setattr(core, "sleep_disabled", lambda: True)
+    # True while reconcile checks for work, False once the helper cleared it.
+    monkeypatch.setattr(core, "sleep_disabled", iter([True, False]).__next__)
     toggled: list[bool] = []
     monkeypatch.setattr(core, "helper_toggle", toggled.append)
     core.write_state(int(time.time()) - 60)
@@ -394,3 +395,57 @@ def test_reconcile_state_keeps_the_state_when_restoring_fails(
     with pytest.raises(core.ClamshellError):
         core.reconcile_state()
     assert core.read_state().deadline is not None
+
+
+def test_reconcile_state_keeps_the_state_when_the_flag_stays_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A helper success that leaves SleepDisabled set is a failure.
+
+    Without the re-read the session would be reported as restored while the
+    Mac still could not sleep, with the watcher and state already gone.
+    """
+    monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
+    monkeypatch.setattr(core, "timer_job_running", lambda: False)
+    monkeypatch.setattr(core, "sleep_disabled", lambda: True)
+    monkeypatch.setattr(core, "helper_toggle", lambda _enabled: None)
+    monkeypatch.setattr(core.time, "sleep", lambda _s: None)
+    core.write_state(int(time.time()) - 60)
+    with pytest.raises(core.ClamshellError, match="SleepDisabled is still 1"):
+        core.reconcile_state()
+    assert core.read_state().deadline is not None
+
+
+def test_disable_sleep_verified_returns_when_the_flag_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    toggled: list[bool] = []
+    monkeypatch.setattr(core, "helper_toggle", toggled.append)
+    monkeypatch.setattr(core, "sleep_disabled", lambda: False)
+    core.disable_sleep_verified()
+    assert toggled == [False]
+
+
+def test_disable_sleep_verified_retries_a_flag_that_lags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flag that clears only after a moment still counts as success."""
+    readings = iter([True, False])
+    toggled: list[bool] = []
+    slept: list[float] = []
+    monkeypatch.setattr(core, "helper_toggle", toggled.append)
+    monkeypatch.setattr(core, "sleep_disabled", lambda: next(readings))
+    monkeypatch.setattr(core.time, "sleep", slept.append)
+    core.disable_sleep_verified()
+    assert toggled == [False, False]
+    assert slept and slept[0] > 0
+
+
+def test_disable_sleep_verified_raises_when_the_flag_stays_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(core, "helper_toggle", lambda _enabled: None)
+    monkeypatch.setattr(core, "sleep_disabled", lambda: True)
+    monkeypatch.setattr(core.time, "sleep", lambda _s: None)
+    with pytest.raises(core.ClamshellError, match="SleepDisabled is still 1"):
+        core.disable_sleep_verified()

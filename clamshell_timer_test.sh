@@ -11,6 +11,11 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 FAILURES=0
 
+# Redirect the watcher log before any sourced function can write to it, so a
+# test run never appends decisions to the user's real log file.
+LOG="$WORK/clamshell.log"
+export LOG
+
 assert_eq() {
     local actual="$1" expected="$2" description="$3"
     if [[ "$actual" == "$expected" ]]; then
@@ -80,6 +85,9 @@ assert_eq "$(run_deadline_case "$FUTURE")" "no" "future deadline does not trigge
 # The lid guard blanks the built-in panel while the lid is shut, and only then.
 # Every probe is stubbed, so the real lid, displays and power state are untouched.
 BLANK_LOG="$WORK/blank.log"
+SLEEP_LOG="$WORK/sleep.log"
+# The plain `pmset -g` answer seen by sleep_disabled; cases overwrite it.
+SLEEP_REPORT=" SleepDisabled              0"
 LID_YES='      "AppleClamshellState" = Yes'
 LID_NO='      "AppleClamshellState" = No'
 ONE_INTERNAL='{"spdisplays_ndrvs":[{"spdisplays_connection_type":"spdisplays_internal"}]}'
@@ -103,10 +111,12 @@ stub_pmset_for_lid() {
             -g)
                 case "${2:-}" in
                     assertions) printf '%s\n' "$ASSERTIONS_REPORT" ;;
+                    "") printf '%s\n' "$SLEEP_REPORT" ;;
                     *) printf '%s\n' "$STUB_BATT" ;;
                 esac
                 ;;
             displaysleepnow) printf 'BLANKED\n' >> "$BLANK_LOG" ;;
+            sleepnow) printf 'SLEPT\n' >> "$SLEEP_LOG" ;;
         esac
     }
 }
@@ -137,11 +147,31 @@ rm -f "$BLANK_LOG"
 blank_display_for_lid
 assert_true "[[ -s '$BLANK_LOG' ]]" "a shut lid with a lit panel blanks the display"
 
+# settle_sleep must only ask for sleep in the shut-lid case without an external
+# display; SLEEP_NOW=0 opts out entirely. Cases run in a subshell, so the
+# globals below are restored by each call's own assignments.
+run_settle_case() {
+    local sleep_now="$1" lid="$2" displays="$3"
+    SLEEP_NOW="$sleep_now" LID_STATE="$lid" DISPLAY_REPORT="$displays"
+    rm -f "$SLEEP_LOG"
+    settle_sleep
+    if [[ -s "$SLEEP_LOG" ]]; then printf 'slept'; else printf 'kept'; fi
+}
+
+assert_eq "$(run_settle_case 1 "$LID_YES" "$ONE_INTERNAL")" "slept" "a shut lid with no external display forces sleep"
+assert_eq "$(run_settle_case 0 "$LID_YES" "$ONE_INTERNAL")" "kept" "SLEEP_NOW=0 never forces sleep"
+assert_eq "$(run_settle_case 1 "$LID_NO" "$ONE_INTERNAL")" "kept" "an open lid does not force sleep"
+assert_eq "$(run_settle_case 1 "$LID_YES" "$WITH_EXTERNAL")" "kept" "an external display keeps the Mac awake"
+assert_eq "$(run_settle_case 1 "$LID_YES" "")" "kept" "an unknown display list does not force sleep"
+SLEEP_NOW=1
+LID_STATE="$LID_YES"
+DISPLAY_REPORT="$ONE_INTERNAL"
+
 # restore_sleep must keep the state file and the job when the helper call fails,
 # so the pending restore stays visible instead of silently draining the battery.
 STATE="$WORK/state.plist"
 : > "$STATE"
-export LOG="$WORK/clamshell.log"
+
 ATTEMPTS=0
 MAX_ATTEMPTS=3
 
@@ -172,11 +202,27 @@ assert_true "grep -q 'Could not restore sleep' '$NOTIFY_LOG'" "giving up posts a
 
 stub_helper_ok
 ATTEMPTS=0
-rm -f "$NOTIFY_LOG"
+rm -f "$NOTIFY_LOG" "$SLEEP_LOG"
 restore_sleep "battery reached 15%"
 assert_eq "$?" "0" "a successful restore reports success"
 assert_true "[[ ! -f '$STATE' ]]" "a successful restore clears the state file"
 assert_true "grep -q 'battery reached 15%' '$NOTIFY_LOG'" "a successful restore names the reason"
+assert_true "[[ -s '$SLEEP_LOG' ]]" "a confirmed restore under a shut lid requests sleep"
+
+# A helper success that leaves SleepDisabled set must retry like a failure:
+# the exit code alone is not evidence the machine can sleep again, and tearing
+# down around a still-disabled sleep would strand the battery unnoticed.
+SLEEP_REPORT=" SleepDisabled              1"
+STATE="$WORK/state.plist"
+: > "$STATE"
+ATTEMPTS=0
+rm -f "$NOTIFY_LOG" "$SLEEP_LOG"
+restore_sleep "the timer finished"
+assert_eq "$?" "2" "a helper success with the flag still set asks for a retry"
+assert_true "[[ -f '$STATE' ]]" "an unconfirmed restore keeps the state file"
+assert_true "[[ ! -s '$SLEEP_LOG' ]]" "an unconfirmed restore never forces sleep"
+assert_true "grep -q 'failed to restore sleep' '$LOG'" "an unconfirmed restore is logged"
+SLEEP_REPORT=" SleepDisabled              0"
 
 # The notification is suppressed entirely when NOTIFY=0.
 NOTIFY=0
@@ -192,6 +238,19 @@ FLOOR=20
 assert_eq "$(end_reason)" "battery reached 15%" "the floor is named when it triggered"
 FLOOR=0
 assert_eq "$(end_reason)" "the timer finished" "the timer is named without a floor"
+
+# The restore notification must go out before the job removes itself: the remove
+# signals this very process, so anything queued after it may never run.
+ORDER_LOG="$WORK/order.log"
+launchctl() { printf 'remove\n' >> "$ORDER_LOG"; }
+rm -f "$ORDER_LOG"
+NOTIFY=1
+STATE="$WORK/order-state.plist"
+: > "$STATE"
+ATTEMPTS=0
+restore_sleep "the timer finished"
+assert_true "grep -q 'Sleep restored' '$NOTIFY_LOG'" "the restore notification is sent"
+assert_true "[[ -s '$ORDER_LOG' ]]" "the job is still removed afterwards"
 
 if (( FAILURES > 0 )); then
     printf '\n%d check(s) failed\n' "$FAILURES"

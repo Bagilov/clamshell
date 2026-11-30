@@ -201,6 +201,35 @@ def helper_toggle(enabled: bool) -> None:
     run(["sudo", "-n", str(HELPER_PATH), action])
 
 
+def disable_sleep_verified(attempts: int = 2) -> None:
+    """Restore sleep through the helper and confirm the flag really cleared.
+
+    A zero exit code only proves ``pmset`` ran; a policy override or a race can
+    leave ``SleepDisabled`` set, and the caller would then report success while
+    the Mac still cannot sleep — with the watcher and state already gone, no
+    trace of the breakage remains. Re-reading the flag is the only proof the
+    machine can actually sleep again.
+
+    Args:
+        attempts: How many times to toggle before declaring failure. The flag
+            update can lag the helper by a moment, so the second read follows a
+            short pause.
+
+    Raises:
+        ClamshellError: If ``SleepDisabled`` is still set after the attempts.
+    """
+    for attempt in range(attempts):
+        helper_toggle(False)
+        if not sleep_disabled():
+            return
+        if attempt + 1 < attempts:
+            time.sleep(1.0)
+    raise ClamshellError(
+        "the helper reported success but SleepDisabled is still 1; "
+        "run 'clamshell diagnose' and check the helper log for who holds sleep"
+    )
+
+
 def sleep_display() -> None:
     """Turn the display off immediately.
 
@@ -263,29 +292,87 @@ def read_state() -> TimerState:
     return TimerState(deadline=deadline, floor=floor, watching=watching)
 
 
+def clear_timer_jobs() -> None:
+    """Remove the watcher job, including labels used by earlier versions.
+
+    The job is removed without touching the state file, so a caller that is about
+    to start a replacement job does not lose the record of the session when the
+    replacement fails to start.
+    """
+    for label in (TIMER_LABEL, *LEGACY_TIMER_LABELS):
+        run(["launchctl", "remove", label], check=False)
+
+
 def cancel_timer() -> None:
     """Remove the scheduled restore job and clear persisted state.
 
     Labels used by earlier versions are removed too, so an upgrade cannot leave
     an old job behind that would restore sleep at the wrong time.
     """
-    for label in (TIMER_LABEL, *LEGACY_TIMER_LABELS):
-        run(["launchctl", "remove", label], check=False)
+    clear_timer_jobs()
     write_state(None)
 
 
-def timer_job_running() -> bool:
-    """Whether the auto-restore watcher is currently registered with launchd.
+#: ``launchctl list`` rows are ``PID  Status  Label``.
+_JOB_FIELDS = 3
 
-    The watcher is submitted as a transient job, so it disappears on reboot and
-    can also die on its own. Without this check a leftover state file would look
-    like a live session that never fires.
+
+def parse_timer_job(
+    list_output: str, label: str = TIMER_LABEL
+) -> tuple[int | None, int | None]:
+    """Extract the watcher's ``(pid, last_status)`` from ``launchctl list``.
+
+    Each row reads ``<pid>\\t<last-status>\\t<label>``. A live job carries a
+    numeric pid; a job whose process died keeps its label with a ``-`` pid and
+    the status of its last run. Values that cannot be parsed stay ``None``
+    rather than defaulting to zero, so an unexpected format never reads as a
+    live job.
+
+    Args:
+        list_output: Raw stdout of ``launchctl list``.
+        label: Job label to look for, defaulting to the current timer label.
 
     Returns:
-        ``True`` when the watcher label is present in ``launchctl list``.
+        ``(pid, status)``; ``(None, None)`` when the label is not listed.
     """
-    result = run(["launchctl", "list"], check=False)
-    return TIMER_LABEL in result.stdout
+    for line in list_output.splitlines():
+        parts = line.split()
+        if len(parts) < _JOB_FIELDS or parts[-1] != label:
+            continue
+        return _parse_int(parts[0]), _parse_int(parts[1])
+    return None, None
+
+
+def _parse_int(token: str) -> int | None:
+    try:
+        return int(token)
+    except ValueError:
+        return None
+
+
+def timer_job_pid() -> int | None:
+    """Live pid of the watcher job, or None when no watcher is running."""
+    return parse_timer_job(run(["launchctl", "list"], check=False).stdout)[0]
+
+
+def timer_job_status() -> int | None:
+    """Exit status launchd last recorded for the watcher job, if listed."""
+    return parse_timer_job(run(["launchctl", "list"], check=False).stdout)[1]
+
+
+def timer_job_running() -> bool:
+    """Whether the auto-restore watcher process is actually alive.
+
+    The job is transient: it disappears on reboot and can also die on its own,
+    but a dead entry still shows its label in ``launchctl list`` with a ``-``
+    pid. Treating the bare label as running makes ``reconcile`` leave a dead
+    watcher in place and sleep stays disabled with nothing scheduled to restore
+    it.
+
+    Returns:
+        ``True`` only when the label carries a numeric pid.
+    """
+    return timer_job_pid() is not None
 
 
 def reconcile_state() -> str:
@@ -321,9 +408,10 @@ def reconcile_state() -> str:
     now = int(time.time())
     if stored.deadline is not None and stored.deadline <= now:
         # The moment passed with no watcher alive, so the session is orphaned.
-        # Restore first: if that fails the state stays, as in `cmd_off`.
+        # Restore first: if that fails the state stays, as in `cmd_off`, and the
+        # flag is re-read because a silent failure here strands the machine.
         if sleep_disabled():
-            helper_toggle(False)
+            disable_sleep_verified()
         cancel_timer()
         return "restored"
 
@@ -358,7 +446,10 @@ def schedule_auto_off(seconds: int | None, floor: int = 0) -> int | None:
     """
     if seconds is not None and seconds <= 0:
         raise ClamshellError("duration must be greater than zero")
-    cancel_timer()
+    # Only the job is replaced here: the state file is written once the new job
+    # is actually registered. Clearing it first would leave sleep disabled with
+    # no watcher and no record of the session if `launchctl submit` failed.
+    clear_timer_jobs()
     deadline = int(time.time()) + seconds if seconds is not None else FAR_FUTURE
     script = (
         f"exec /bin/bash {shlex.quote(str(TIMER_SCRIPT))} "

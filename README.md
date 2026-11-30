@@ -163,7 +163,11 @@ clamshell on --for 1h           # disable sleep for one hour, then restore
 clamshell on --battery 20       # disable sleep until the battery hits 20%
 clamshell on --for 4h --battery 20   # whichever trigger fires first
 clamshell on --darken           # also blank the display now
-clamshell off                   # restore normal sleep behaviour
+clamshell off                   # restore normal sleep behaviour (and sleep now
+                                # if the lid is shut with no external display)
+clamshell off --no-sleep        # restore without forcing the machine to sleep
+clamshell diagnose              # why this Mac will or will not sleep, right now
+clamshell diagnose --json       # the same facts as JSON, for scripts
 clamshell status                # show state and pending triggers
 clamshell status --json         # same facts as JSON, for scripts
 clamshell battery               # show battery level and the configured floor
@@ -180,7 +184,26 @@ up to a maximum of 30 days.
 If the machine restarts while a session is pending, the transient watcher job is
 gone but the state file remains. The menu bar app calls `clamshell reconcile` at
 launch: a trigger still in the future is re-armed with the time that is left, and
-one that already passed restores sleep instead of leaving it disabled.
+one that already passed restores sleep instead of leaving it disabled. A leftover
+watcher entry that lists a dead process counts as gone, so a crashed watcher is
+re-armed rather than silently trusted.
+
+`clamshell diagnose` is read-only and needs no privileges: it reports whether
+sleep is currently disabled, who holds power assertions (keeping a lid closed
+over a running Mac is usually one of these), the lid and external-display state,
+whether the watcher process is actually alive, and whether the menu bar app and
+the terminal run the same installed copy. It ends with a one-line verdict.
+
+## Sleeping when the lid closes
+
+`clamshell off` clears the sleep-disable flag, but a Mac whose lid was closed
+*during* the session stays awake after it: macOS only evaluates the lid on an
+event, and the restore is not one. So after a confirmed restore — and only if
+the lid is shut with no external display attached — the CLI runs
+`pmset sleepnow` and the watcher does the same when its session ends. Use
+`clamshell off --no-sleep` (or `SLEEP_NOW=0` in the watcher environment) when
+something else must stay in charge, e.g. a headless job. The probe fails safe:
+if the lid state or the display list cannot be read, nothing is forced.
 
 ## Updates
 
@@ -217,6 +240,14 @@ How it behaves, following the usual practice for a self-updating app:
 - **An active session survives.** After an upgrade the watcher is re-armed with
   the time that is left, so the new code takes over without restoring sleep, and
   the updated sources are copied into the user-owned support directory.
+- **The consented version is the installed version.** The app passes
+  `--expect-version`, and an install always re-runs the check: a release
+  published between the dialog and the click makes the CLI refuse instead of
+  installing something the user never saw.
+- **Nothing unvalidated reaches root.** The asset name must be a bare
+  `Clamshell-<version>.pkg`, the download is https on GitHub with the size
+  checked against the API, and the checksum is verified again inside the
+  privileged script immediately before the installer runs.
 
 ## Install the menu bar app
 
@@ -279,7 +310,9 @@ for as long as the session lasts, including an unlimited one. The watcher checks
 every 20 seconds and restores sleep when either the deadline passes or, while
 running unplugged, the battery drops to the configured floor. It then calls the
 helper's `off` action through the same sudoers rule and clears the state file. No
-second prompt appears.
+second prompt appears. The restore counts as done only when `pmset -g` confirms
+`SleepDisabled 0` afterwards; a helper success that leaves the flag set is retried
+within the same attempt budget as a failure, and giving up posts a notification.
 
 When the session ends the watcher posts a notification naming the reason (the
 timer finished, or the battery reached the floor), and it notifies if a restore

@@ -11,6 +11,10 @@
 # does that, and on battery that timer is off), so a shut lid can leave the panel
 # lit. Each pass blanks it again unless an external display is attached.
 #
+# Finally, a restored session under a shut lid gets an explicit `pmset sleepnow`:
+# lifting the ban does not re-evaluate a lid that has not moved, so without the
+# nudge the Mac would idle awake until the lid is reopened (SLEEP_NOW=0 opts out).
+#
 # Usage: clamshell-timer <deadline-epoch> <floor-percent|0> <state-path>
 #
 # Source with CLAMSHELL_TIMER_LIB=1 to reuse the decision helpers in tests.
@@ -35,6 +39,11 @@ LOG=${LOG:-$HOME/Library/Logs/clamshell.log}
 # the restore is retried before the watcher gives up.
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-5}
 ATTEMPTS=0
+# Ask macOS to sleep once the session ends under a shut lid. A lifted
+# `disablesleep` ban is not re-evaluated until the lid moves, so without this
+# the Mac would idle awake after a closed-lid session. Set to 0 to leave the
+# sleep decision to the next lid event (for headless or scripted setups).
+SLEEP_NOW=${SLEEP_NOW:-1}
 
 log_line() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG" 2>/dev/null || true
@@ -48,7 +57,11 @@ log_line() {
 notify() {
     (( NOTIFY == 1 )) || return 0
     local message=$1
-    "$OSASCRIPT" -e "display notification \"${message//\"/\\\"}\" \
+    # Backslash first, then the quote: AppleScript would otherwise read a
+    # trailing backslash as an escape for the closing quote.
+    message=${message//\\/\\\\}
+    message=${message//\"/\\\"}
+    "$OSASCRIPT" -e "display notification \"${message}\" \
 with title \"Clamshell\"" >/dev/null 2>&1 || true
 }
 
@@ -107,6 +120,35 @@ display_is_on() {
     [[ "$report" == *"display is on"* ]]
 }
 
+# Whether macOS still reports sleep as disabled. An unreadable report counts as
+# "disabled": a restore whose effect cannot be confirmed must retry, never
+# claim success.
+sleep_disabled() {
+    local report
+    report=$("$PMSET" -g 2>/dev/null) || return 0
+    [[ "$report" == *"SleepDisabled"* ]] || return 1
+    ! grep -qE 'SleepDisabled[[:space:]]+0' <<<"$report"
+}
+
+# Whether the lid is shut with no external display: the closed-lid situation
+# the user meant when starting a session. An unknown display state counts as
+# "attached", so sleep is only forced when it is unambiguously wanted.
+lid_shut_no_display() {
+    lid_closed || return 1
+    external_display_attached && return 1
+    return 0
+}
+
+# Ask macOS to sleep now: lifting the ban does not re-evaluate a lid that has
+# not moved since the session started, so without this nudge a closed-lid
+# session ends with the Mac idling awake until the lid is reopened.
+settle_sleep() {
+    (( SLEEP_NOW == 1 )) || return 0
+    lid_shut_no_display || return 0
+    "$PMSET" sleepnow 2>/dev/null || true
+    log_line "requested sleep for a shut lid"
+}
+
 # Whether the built-in panel has to be blanked right now: a shut lid, still lit,
 # with no external display attached. Ordered cheapest probe first, and any probe
 # failure means "leave the screen alone".
@@ -139,7 +181,10 @@ blank_display_for_lid() {
 # Returns: 0 when sleep was restored and cleaned up, 1 otherwise.
 restore_sleep() {
     local reason=${1:-"the timer finished"}
-    if ! sudo -n "$HELPER" off 2>/dev/null; then
+    # A helper exit code of 0 only proves `pmset` ran; the flag is re-read so a
+    # silent policy override cannot make the watcher tear down around a sleep
+    # that is still disabled.
+    if ! sudo -n "$HELPER" off 2>/dev/null || sleep_disabled; then
         ATTEMPTS=$((ATTEMPTS + 1))
         log_line "failed to restore sleep (attempt $ATTEMPTS/$MAX_ATTEMPTS)"
         if (( ATTEMPTS >= MAX_ATTEMPTS )); then
@@ -150,9 +195,12 @@ restore_sleep() {
         return 2
     fi
     [[ -n "${STATE:-}" ]] && rm -f "$STATE"
-    launchctl remove "$LABEL" 2>/dev/null || true
+    # Everything user-visible happens before the job removes itself: `launchctl
+    # remove` signals this very process, so anything after it may never run.
     log_line "sleep restored"
     notify "Sleep restored: ${reason}."
+    settle_sleep
+    launchctl remove "$LABEL" 2>/dev/null || true
     return 0
 }
 

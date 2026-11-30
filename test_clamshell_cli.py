@@ -27,13 +27,28 @@ DEADLINE_SECONDS = 600
 @pytest.fixture
 def stubbed(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[list[str]]]:
     """Replace system calls with recorders and return the recorded buckets."""
-    calls: dict[str, list[list[str]]] = {"run": [], "toggled": [], "sleep": []}
+    calls: dict[str, list[list[str]]] = {
+        "run": [],
+        "toggled": [],
+        "sleep": [],
+        "verified": [],
+        "forced": [],
+    }
     monkeypatch.setattr(core, "require_macos", lambda: None)
     monkeypatch.setattr(core, "run", lambda argv, **k: calls["run"].append(list(argv)))
     monkeypatch.setattr(
         cli, "helper_toggle", lambda enabled: calls["toggled"].append([str(enabled)])
     )
     monkeypatch.setattr(cli, "sleep_display", lambda: calls["sleep"].append(["sleep"]))
+    monkeypatch.setattr(
+        cli, "disable_sleep_verified", lambda: calls["verified"].append(["off"])
+    )
+
+    def forced() -> bool:
+        calls["forced"].append(True)
+        return False
+
+    monkeypatch.setattr(cli, "sleep_if_lid_shut", forced)
     return calls
 
 
@@ -102,7 +117,7 @@ def test_off_cancels_timer_and_restores_sleep(
 ) -> None:
     monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
     assert cli.main(["off"]) == 0
-    assert stubbed["toggled"] == [["False"]]
+    assert stubbed["verified"] == [["off"]]
     removed = [c for c in stubbed["run"] if c[:2] == ["launchctl", "remove"]]
     assert removed
 
@@ -116,14 +131,60 @@ def test_off_keeps_the_timer_when_restoring_sleep_fails(
     battery could drain with no recovery path.
     """
 
-    def refuse(_enabled: bool) -> None:
+    def refuse() -> None:
         raise core.ClamshellError("sudo refused")
 
     monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
     core.write_state(int(time.time()) + 600)
-    monkeypatch.setattr(cli, "helper_toggle", refuse)
+    monkeypatch.setattr(cli, "disable_sleep_verified", refuse)
     assert cli.main(["off"]) == 1
     assert core.read_state().deadline is not None, "the trigger must survive"
+
+
+def test_off_forces_sleep_when_lid_shut(
+    stubbed: dict, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Closing the lid then stopping must actually put the Mac to sleep."""
+    monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
+    monkeypatch.setattr(cli, "sleep_if_lid_shut", lambda: True)
+    assert cli.main(["off"]) == 0
+    assert "asked macOS to sleep now" in capsys.readouterr().out
+
+
+def test_off_no_sleep_skips_the_forced_sleep(stubbed: dict, tmp_path: Path) -> None:
+    """--no-sleep keeps the old behaviour for headless and scripted setups."""
+    assert cli.main(["off", "--no-sleep"]) == 0
+    assert stubbed["forced"] == []
+
+
+def test_off_still_cancels_the_timer_without_a_shut_lid(
+    stubbed: dict, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
+    monkeypatch.setattr(cli, "sleep_if_lid_shut", lambda: False)
+    assert cli.main(["off"]) == 0
+    assert stubbed["verified"] == [["off"]]
+
+
+def test_diagnose_prints_the_human_report(
+    stubbed: dict, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The report ends with the one-line verdict."""
+    monkeypatch.setattr(cli, "collect", lambda: "fake-report")
+    monkeypatch.setattr(cli, "render", lambda _r: "fake-report")
+    assert cli.main(["diagnose"]) == 0
+    out = capsys.readouterr().out
+    assert "fake-report" in out
+
+
+def test_diagnose_json_is_machine_readable(
+    stubbed: dict, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(cli, "collect", lambda: "fake-report")
+    monkeypatch.setattr(cli, "as_json", lambda _r: {"fake": True})
+    assert cli.main(["diagnose", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"fake": True}
 
 
 def test_status_json_is_machine_readable(
@@ -309,3 +370,36 @@ def test_helper_source_raises_when_nothing_exists(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(cli, "HELPER_PATH", tmp_path / "absent")
     with pytest.raises(core.ClamshellError):
         cli.helper_source()
+
+
+def test_uninstall_asks_for_admin_before_stopping_the_watcher(
+    stubbed: dict, monkeypatch, tmp_path
+) -> None:
+    """Cancelling the password prompt must not leave sleep disabled and unwatched.
+
+    The privileged step is what restores sleep, so it has to run first: it can be
+    cancelled, and stopping the watcher beforehand would strand the machine with
+    sleep off and nothing scheduled to turn it back on.
+    """
+    order: list[str] = []
+    monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
+    monkeypatch.setattr(cli, "SUPPORT_DIR", tmp_path / "support")
+    monkeypatch.setattr(cli, "admin_shell", lambda script: order.append("admin"))
+    monkeypatch.setattr(cli, "cancel_timer", lambda: order.append("cancel"))
+    assert cli.main(["uninstall"]) == 0
+    assert order == ["admin", "cancel"]
+
+
+def test_uninstall_leaves_the_watcher_alone_when_the_admin_step_fails(
+    stubbed: dict, monkeypatch, tmp_path
+) -> None:
+    cancelled: list[bool] = []
+
+    def failing_admin(script: str) -> None:
+        raise core.ClamshellError("administrator action cancelled")
+
+    monkeypatch.setattr(core, "STATE_PATH", tmp_path / "state.plist")
+    monkeypatch.setattr(cli, "admin_shell", failing_admin)
+    monkeypatch.setattr(cli, "cancel_timer", lambda: cancelled.append(True))
+    assert cli.main(["uninstall"]) == 1
+    assert cancelled == []
