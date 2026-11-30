@@ -178,6 +178,11 @@ def install_sources(source_dir: Path) -> Path:
         destination.write_text(source.read_text())
         if name in (HELPER_NAME, TIMER_NAME):
             destination.chmod(0o755)
+    marker = re.search(
+        r'^VERSION = "([^"]+)"', (SUPPORT_DIR / "clamshell_core.py").read_text(), re.M
+    )
+    if marker is not None:
+        (SUPPORT_DIR / "VERSION").write_text(f"{marker.group(1)}\n")
     local = SUPPORT_DIR / "clamshell"
     entry = SUPPORT_DIR / "clamshell_cli.py"
     local.write_text(f'#!/bin/sh\nexec "{pick_interpreter()}" "{entry}" "$@"\n')

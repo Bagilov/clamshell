@@ -47,6 +47,12 @@ def test_package_stages_every_cli_module() -> None:
         )
 
 
+def test_package_stages_version_marker() -> None:
+    """The lib payload needs the VERSION file or diagnose cannot see it."""
+    script = (REPO / "package.sh").read_text()
+    assert '"$PAYLOAD/usr/local/lib/clamshell/VERSION"' in script
+
+
 def test_package_stages_timer_and_helper() -> None:
     """The watcher and the helper are payload files with modes that matter."""
     script = (REPO / "package.sh").read_text()

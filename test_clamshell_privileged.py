@@ -155,6 +155,28 @@ def test_install_sources_includes_helper_so_reinstall_works(
     assert (support / core.TIMER_NAME).exists()
 
 
+def test_install_sources_writes_the_version_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Diagnose compares installed copies through this marker."""
+    source = make_source(tmp_path)
+    (source / "clamshell_core.py").write_text('VERSION = "9.9.9"\n')
+    support = tmp_path / "support"
+    monkeypatch.setattr(privileged, "SUPPORT_DIR", support)
+    privileged.install_sources(source)
+    assert (support / "VERSION").read_text().strip() == "9.9.9"
+
+
+def test_install_sources_skips_the_marker_without_a_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_source(tmp_path)
+    support = tmp_path / "support"
+    monkeypatch.setattr(privileged, "SUPPORT_DIR", support)
+    privileged.install_sources(source)
+    assert not (support / "VERSION").exists()
+
+
 def test_install_sources_raises_for_missing_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -59,6 +59,9 @@ mkdir -p "$PAYLOAD/usr/local/lib/clamshell" \
 # Every module the CLI imports is staged by glob: a hand-written list silently
 # shipped a broken 0.6.0 payload when three new modules were forgotten.
 install -m 644 "$REPO_DIR"/clamshell_*.py "$PAYLOAD/usr/local/lib/clamshell/"
+# The marker lets `clamshell diagnose` compare the installed copies; without it
+# the version-skew check silently degrades to "unknown".
+printf '%s\n' "$VERSION" > "$PAYLOAD/usr/local/lib/clamshell/VERSION"
 install -m 755 "$REPO_DIR/clamshell_timer.sh" "$PAYLOAD/usr/local/lib/clamshell/"
 install -m 755 "$REPO_DIR/clamshell_helper.sh" "$PAYLOAD/usr/local/lib/clamshell/"
 install -m 755 "$REPO_DIR/clamshell_helper.sh" "$PAYLOAD/usr/local/sbin/clamshell-helper"
