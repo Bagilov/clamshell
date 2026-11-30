@@ -24,6 +24,8 @@ _VERSION_RE = re.compile(
     r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$"
 )
 _DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
+#: A bare installer file name: no separators, no traversal, no shell metacharacters.
+_SAFE_ASSET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.pkg$")
 #: Asset suffixes that look like an installer but are metadata, not a package.
 _ASSET_REJECT_SUFFIXES = (".sha256", ".sha256sum", ".sig", ".json", ".txt")
 
@@ -143,27 +145,69 @@ def _compare_prerelease(left: str, right: str) -> int:
     return -1 if len(left_fields) < len(right_fields) else 1
 
 
-def select_asset(assets: list[dict]) -> dict | None:
+def canonical_asset_name(version: str) -> str:
+    """Return the installer file name this project publishes for a version.
+
+    Args:
+        version: Bare version, e.g. ``0.5.0``.
+
+    Returns:
+        ``Clamshell-<version>.pkg``.
+    """
+    return f"Clamshell-{version}.pkg"
+
+
+def is_safe_asset_name(name: str) -> bool:
+    """Whether an asset name is a plain file name that is safe to join and quote.
+
+    The name comes from a network response and is later handed to a root shell, so
+    a value such as ``../../tmp/evil.pkg`` or ``a" ; rm -rf /.pkg`` must never
+    reach that point. Only a single path component made of safe characters and
+    ending in ``.pkg`` is accepted.
+
+    Args:
+        name: Asset file name from the GitHub API.
+
+    Returns:
+        ``True`` when the name is a bare ``.pkg`` file name.
+    """
+    return _SAFE_ASSET_RE.match(name) is not None
+
+
+def select_asset(assets: list[dict], version: str | None = None) -> dict | None:
     """Pick the installer asset from a release's asset list.
 
-    Prefers a ``.pkg``, and skips sidecar files such as ``.pkg.sha256`` or
-    ``.pkg.sig`` that also end in a package-like name.
+    Prefers the canonical ``Clamshell-<version>.pkg`` name, then the first usable
+    ``.pkg``. Sidecar files such as ``.pkg.sha256`` or ``.pkg.sig`` are skipped,
+    as are names that are not a bare file name and assets that are not uploaded
+    yet.
 
     Args:
         assets: Decoded ``assets`` array of a GitHub release.
+        version: Release version, used to prefer the canonical asset name.
 
     Returns:
         The chosen asset mapping, or None when the release carries no installer.
     """
+    usable: list[dict] = []
     for asset in assets:
         name = str(asset.get("name", ""))
-        if not name.endswith(".pkg"):
+        if not is_safe_asset_name(name):
             continue
         lowered = name.lower()
         if any(lowered.endswith(suffix) for suffix in _ASSET_REJECT_SUFFIXES):
             continue
-        return asset
-    return None
+        if str(asset.get("state") or "uploaded") != "uploaded":
+            continue
+        usable.append(asset)
+    if not usable:
+        return None
+    if version is not None:
+        canonical = canonical_asset_name(version)
+        for asset in usable:
+            if str(asset.get("name", "")) == canonical:
+                return asset
+    return usable[0]
 
 
 def to_release(payload: dict) -> Release | None:
@@ -181,7 +225,11 @@ def to_release(payload: dict) -> Release | None:
         version = normalize_tag(tag)
     except ReleaseError:
         return None
-    asset = select_asset(payload.get("assets") or [])
+    if payload.get("draft"):
+        # A draft is not published: its download URLs answer 404, and offering it
+        # would turn a normal check into a failed install.
+        return None
+    asset = select_asset(payload.get("assets") or [], version)
     if asset is None:
         return None
     digest = str(asset.get("digest") or "")

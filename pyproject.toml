@@ -9,7 +9,10 @@ select = ["E", "F", "W", "I", "UP", "B", "PL", "RUF", "EXE"]
 
 [tool.ruff.lint.per-file-ignores]
 "test_*.py" = ["EXE001"]
+# Review bundles and their builder carry Russian prose and prompt templates, so
+# the ambiguous-unicode rules only report Cyrillic letters as if they were typos.
+"other/**" = ["RUF001", "RUF002", "RUF003", "EXE001", "E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["."]
-norecursedirs = ["build", "ui", ".venv"]
+norecursedirs = ["build", "ui", ".venv", "other"]

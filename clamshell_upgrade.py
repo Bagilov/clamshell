@@ -21,11 +21,13 @@ installer. The conventions it follows:
 from __future__ import annotations
 
 import hashlib
+import shlex
 import shutil
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from clamshell_core import (
     DEFAULT_TIMEOUT,
@@ -39,10 +41,14 @@ from clamshell_core import (
     sleep_disabled,
 )
 from clamshell_privileged import admin_shell, install_sources
-from clamshell_release import Release
+from clamshell_release import Release, canonical_asset_name
 
 INSTALLER = Path("/usr/sbin/installer")
 CURL = Path("/usr/bin/curl")
+SHASUM = Path("/usr/bin/shasum")
+#: Host that serves a GitHub release asset. Redirects land on GitHub's CDN,
+#: which is allowed by pinning the redirect protocol, not by trusting any host.
+ASSET_HOST = "github.com"
 #: How much of the installer is read per read call while hashing.
 _CHUNK = 1024 * 1024
 
@@ -99,6 +105,12 @@ def sha256_of(path: Path) -> str:
 def download_release(release: Release, destination: Path) -> Path:
     """Download a release's installer asset to ``destination``.
 
+    The URL comes from a network response, so it is checked before it is used:
+    only ``https`` on GitHub's own host is accepted, and redirects are pinned to
+    https as well. The transfer itself is bounded by ``curl --max-time``, not by
+    the CLI's default subprocess timeout, which would kill a slow download far
+    shorter than curl's own limit.
+
     Args:
         release: Release whose asset should be fetched.
         destination: Path to write the installer to.
@@ -107,10 +119,17 @@ def download_release(release: Release, destination: Path) -> Path:
         The written path.
 
     Raises:
-        ClamshellError: If the asset URL is missing or the download fails.
+        ClamshellError: If the asset URL is missing, untrusted, or the download
+            is empty or does not match the size the API reported.
     """
     if not release.asset_url:
         raise ClamshellError(f"release {release.version} has no installer asset")
+    parsed = urlparse(release.asset_url)
+    if parsed.scheme != "https" or parsed.hostname != ASSET_HOST:
+        raise ClamshellError(
+            f"refusing to download from {release.asset_url}: "
+            f"expected https on {ASSET_HOST}"
+        )
     if not CURL.exists():
         raise ClamshellError(f"missing {CURL}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +137,10 @@ def download_release(release: Release, destination: Path) -> Path:
         [
             str(CURL),
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             str(max(int(DEFAULT_TIMEOUT), 600)),
             "-o",
@@ -125,9 +148,20 @@ def download_release(release: Release, destination: Path) -> Path:
             release.asset_url,
         ],
         check=True,
+        timeout=None,
     )
-    if not destination.exists() or destination.stat().st_size == 0:
+    if not destination.exists():
+        raise ClamshellError("downloaded installer is missing")
+    size = destination.stat().st_size
+    if size == 0:
         raise ClamshellError("downloaded installer is empty")
+    if release.asset_size > 0 and size != release.asset_size:
+        # Report a truncated transfer as what it is; the checksum check below
+        # would also fail, but "checksum mismatch" hides the real cause.
+        raise ClamshellError(
+            f"downloaded installer is {size} bytes, "
+            f"expected {release.asset_size} from the release"
+        )
     return destination
 
 
@@ -164,24 +198,62 @@ def verify_download(path: Path, release: Release, *, allow_unverified: bool) -> 
     return True
 
 
-def install_package(path: Path, *, use_gui_prompt: bool = True) -> None:
-    """Install a ``.pkg`` with the macOS installer.
+def install_package(path: Path, *, expected_digest: str | None = None) -> None:
+    """Install a ``.pkg`` with the macOS installer behind one admin prompt.
+
+    The path and the digest are both quoted for the shell: the path derives from a
+    network-supplied file name, and the whole command runs as root. When a digest
+    is known it is verified again *inside* the privileged script, immediately
+    before the installer runs, so a file swapped after the first check cannot be
+    the one that gets installed.
 
     Args:
         path: Package to install.
-        use_gui_prompt: When true, escalate through a single GUI administrator
-            prompt (the app has no terminal); when false, require an already
-            privileged context or a cached ``sudo``.
+        expected_digest: Hex sha256 to re-verify as root, or None to skip.
 
     Raises:
         ClamshellError: If the installer is missing or the install fails.
     """
     if not INSTALLER.exists():
         raise ClamshellError(f"missing {INSTALLER}")
-    if use_gui_prompt:
-        admin_shell(f"{INSTALLER} -pkg {path} -target /")
-        return
-    run(["sudo", "-n", str(INSTALLER), "-pkg", str(path), "-target", "/"])
+    quoted = shlex.quote(str(path))
+    script = ""
+    if expected_digest is not None:
+        if not SHASUM.exists():
+            raise ClamshellError(f"missing {SHASUM}")
+        expected = shlex.quote(expected_digest)
+        script = (
+            f"printf '%s  %s\\n' {expected} {quoted} | {SHASUM} -a 256 -c - >/dev/null"
+            f" || exit 1; "
+        )
+    admin_shell(f"{script}{INSTALLER} -pkg {quoted} -target /")
+
+
+def _sync_and_rearm() -> tuple[bool, bool, str]:
+    """Re-sync the user copy and re-arm an active session, never raising.
+
+    The package is already installed at this point, so a failure here must not be
+    reported as a failed install: the caller gets a partial success with the
+    reason instead of an exception that hides the completed install.
+
+    Returns:
+        ``(synced, watcher_restarted, detail)`` where ``detail`` is empty unless a
+        step failed.
+    """
+    synced = False
+    restarted = False
+    problems: list[str] = []
+    try:
+        synced = sync_support_dir()
+    except (OSError, ClamshellError) as error:
+        problems.append(f"could not sync the menu bar copy: {error}")
+    try:
+        restarted = restart_watcher()
+    except (OSError, ClamshellError) as error:
+        problems.append(f"could not re-arm the session: {error}")
+    if not synced and not problems:
+        problems.append("no installed sources found to sync")
+    return synced, restarted, "; ".join(problems)
 
 
 def apply_update(
@@ -189,7 +261,6 @@ def apply_update(
     *,
     allow_unverified: bool = False,
     dry_run: bool = False,
-    use_gui_prompt: bool = True,
 ) -> UpgradeResult:
     """Download, verify and install a release, then re-sync the local install.
 
@@ -197,17 +268,25 @@ def apply_update(
         release: Release to apply.
         allow_unverified: Whether to install when the release has no digest.
         dry_run: When true, download and verify but do not install.
-        use_gui_prompt: Whether to escalate through a GUI admin prompt.
 
     Returns:
         An :class:`UpgradeResult` describing what happened.
 
     Raises:
-        ClamshellError: If the download, verification or install fails.
+        ClamshellError: If the asset name is not the expected one, or the
+            download, verification or install fails.
     """
+    canonical = canonical_asset_name(release.version)
+    if release.asset_name != canonical:
+        # The installer is applied as root, so a name that does not belong to
+        # this version is refused rather than passed on.
+        raise ClamshellError(
+            f"refusing to install {release.asset_name or 'an unnamed asset'}: "
+            f"expected {canonical}"
+        )
     staging = Path(tempfile.mkdtemp(prefix="clamshell-upgrade."))
     try:
-        package = staging / (release.asset_name or f"Clamshell-{release.version}.pkg")
+        package = staging / canonical
         download_release(release, package)
         verified = verify_download(package, release, allow_unverified=allow_unverified)
         if dry_run:
@@ -219,16 +298,18 @@ def apply_update(
                 watcher_restarted=False,
                 detail=f"verified {package.name}; not installed (dry run)",
             )
-        install_package(package, use_gui_prompt=use_gui_prompt)
-        sync_support_dir()
-        restarted = restart_watcher()
+        install_package(package, expected_digest=release.digest_hex)
+        _, restarted, problems = _sync_and_rearm()
+        detail = f"installed {release.version}"
+        if problems:
+            detail = f"{detail}; {problems}"
         return UpgradeResult(
             version=release.version,
             installed=True,
             asset_name=release.asset_name,
             digest_verified=verified,
             watcher_restarted=restarted,
-            detail=f"installed {release.version}",
+            detail=detail,
         )
     finally:
         shutil.rmtree(staging, ignore_errors=True)

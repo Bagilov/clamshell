@@ -154,3 +154,78 @@ def test_install_without_a_release_fails(monkeypatch, capsys) -> None:
     stub_check(monkeypatch, release=False)
     assert cli.main(["update", "--install"]) == 1
     assert "Nothing to install" in capsys.readouterr().err
+
+
+def test_install_forces_a_fresh_check(monkeypatch) -> None:
+    """A cached answer may be a day old; installing must re-check."""
+    seen: dict[str, object] = {}
+    info = update_cli.UpdateInfo(
+        current=core.VERSION,
+        latest="0.4.0",
+        release=make_release(),
+        checked_at=0,
+        from_cache=True,
+    )
+
+    def capture(current, **kwargs):
+        seen.update(kwargs)
+        return info
+
+    monkeypatch.setattr(update_cli, "check_for_update", capture)
+    monkeypatch.setattr(core, "require_macos", lambda: None)
+    monkeypatch.setattr(
+        update_cli,
+        "apply_update",
+        lambda release, **_: UpgradeResult(
+            version=release.version,
+            installed=True,
+            asset_name=release.asset_name,
+            digest_verified=True,
+            watcher_restarted=False,
+        ),
+    )
+    assert cli.main(["update", "--install"]) == 0
+    assert seen["force"] is True
+
+
+def test_install_refuses_a_version_the_user_did_not_confirm(
+    monkeypatch, capsys
+) -> None:
+    """Consent names a version; a newer one must not be installed silently."""
+    stub_check(monkeypatch, release=True)
+
+    def forbidden(*_: object, **__: object) -> None:
+        raise AssertionError("a mismatched version must not be installed")
+
+    monkeypatch.setattr(update_cli, "apply_update", forbidden)
+    assert cli.main(["update", "--install", "--expect-version", "0.3.9"]) == 1
+    assert "confirmed for 0.3.9" in capsys.readouterr().err
+
+
+def test_install_accepts_the_confirmed_version(monkeypatch) -> None:
+    stub_check(monkeypatch, release=True)
+    monkeypatch.setattr(core, "require_macos", lambda: None)
+    monkeypatch.setattr(
+        update_cli,
+        "apply_update",
+        lambda release, **_: UpgradeResult(
+            version=release.version,
+            installed=True,
+            asset_name=release.asset_name,
+            digest_verified=True,
+            watcher_restarted=False,
+        ),
+    )
+    assert cli.main(["update", "--install", "--expect-version", "0.4.0"]) == 0
+
+
+def test_install_refuses_when_the_fresh_check_failed(monkeypatch, capsys) -> None:
+    """An offline check must not fall back to a cached release for an install."""
+    stub_check(monkeypatch, release=True, error="cannot reach the release list")
+
+    def forbidden(*_: object, **__: object) -> None:
+        raise AssertionError("a failed check must not install anything")
+
+    monkeypatch.setattr(update_cli, "apply_update", forbidden)
+    assert cli.main(["update", "--install"]) == 1
+    assert "Nothing to install" in capsys.readouterr().err

@@ -220,13 +220,18 @@ def uninstall_command() -> str:
     """Build a shell fragment that removes root-owned files and restores sleep.
 
     Sleep is re-enabled directly with ``pmset`` rather than through the helper,
-    so a missing or already-deleted helper cannot leave sleep disabled.
+    so a missing or already-deleted helper cannot leave sleep disabled. The
+    result is checked before anything is deleted: if sleep is still disabled, the
+    script exits and the helper stays in place, so the user is not left with a Mac
+    that cannot sleep and no tool to fix it.
 
     Returns:
         A shell fragment suitable for :func:`admin_shell`.
     """
     return (
         "pmset disablesleep 0 >/dev/null 2>&1 || true; "
+        "if /usr/bin/pmset -g | /usr/bin/grep -q 'SleepDisabled.*1'; then "
+        'echo "could not re-enable sleep; nothing was removed" >&2; exit 1; fi; '
         f"rm -f /usr/local/sbin/clamshell-helper {SUDOERS_PATH} {CLI_PATH}; "
         f"rm -rf {LIB_DIR}; "
         f"rm -f /var/log/clamshell-helper.log"

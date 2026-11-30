@@ -156,3 +156,47 @@ def test_select_release_skips_releases_without_an_installer() -> None:
 def test_select_release_rejects_a_bad_current_version() -> None:
     with pytest.raises(release.ReleaseError):
         release.select_release([make_release("v0.4.0")], "unknown")
+
+
+def test_asset_name_must_be_a_bare_file_name() -> None:
+    """A name from the API is later used as a root path, so it must be a leaf.
+
+    Traversal, separators and shell metacharacters are the shapes that would
+    either escape the staging directory or break the privileged command.
+    """
+    assert release.is_safe_asset_name("Clamshell-0.5.0.pkg")
+    assert not release.is_safe_asset_name("../../tmp/evil.pkg")
+    assert not release.is_safe_asset_name("sub/dir/Clamshell-0.5.0.pkg")
+    assert not release.is_safe_asset_name('Clamshell"; rm -rf /.pkg')
+    assert not release.is_safe_asset_name("Clamshell 0.5.0.pkg")
+    assert not release.is_safe_asset_name("Clamshell-0.5.0.pkg.sha256")
+
+
+def test_select_asset_ignores_an_unsafe_name() -> None:
+    assets = [{"name": "../../evil.pkg"}, {"name": "Clamshell-1.0.0.pkg"}]
+    assert release.select_asset(assets)["name"] == "Clamshell-1.0.0.pkg"
+
+
+def test_select_asset_prefers_the_canonical_name() -> None:
+    """Two packages in one release must not be picked by list order."""
+    assets = [
+        {"name": "Clamshell-1.0.0-universal.pkg"},
+        {"name": "Clamshell-1.0.0.pkg"},
+    ]
+    assert release.select_asset(assets, "1.0.0")["name"] == "Clamshell-1.0.0.pkg"
+    assert release.select_asset(assets)["name"] == "Clamshell-1.0.0-universal.pkg"
+
+
+def test_select_asset_skips_an_asset_that_is_not_uploaded() -> None:
+    assets = [
+        {"name": "Clamshell-1.0.0.pkg", "state": "new"},
+        {"name": "Clamshell-0.9.0.pkg", "state": "uploaded"},
+    ]
+    assert release.select_asset(assets)["name"] == "Clamshell-0.9.0.pkg"
+
+
+def test_to_release_skips_a_draft() -> None:
+    """A draft answers 404 on its asset URL, so offering it would break install."""
+    draft = make_release("v0.5.0")
+    draft["draft"] = True
+    assert release.to_release(draft) is None

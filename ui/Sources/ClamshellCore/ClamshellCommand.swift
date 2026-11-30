@@ -112,18 +112,31 @@ public struct ClamshellCommand: Sendable {
     /// How long a terminated child may take to exit before it is killed.
     private static let terminateGrace: TimeInterval = 5
 
+    /// Wait allowed for an update check: the CLI bounds the network call itself,
+    /// so this only has to be longer than that bound.
+    private static let networkTimeout: TimeInterval = 180
+
+    /// Wait allowed for install and uninstall: they download a package and keep
+    /// an administrator password dialog open for as long as the user needs.
+    private static let longTimeout: TimeInterval = 900
+
     /// Run the CLI with the given arguments and return its stdout.
     ///
     /// Both pipes are drained on background queues while the child runs. A macOS
     /// pipe buffer is about 64 KiB, so reading only after exit deadlocks as soon
     /// as the CLI writes more than that — a Python traceback on stderr is enough.
-    /// Waiting is bounded by `timeout`, after which the child is terminated and,
-    /// if it still refuses to exit, killed.
+    /// Waiting is bounded by the effective timeout, after which the child is
+    /// terminated and, if it still refuses to exit, killed.
     ///
-    /// - Parameter arguments: Subcommand and options, for example `["on", "--for", "1h"]`.
+    /// - Parameters:
+    ///   - arguments: Subcommand and options, for example `["on", "--for", "1h"]`.
+    ///   - limit: Overrides the instance timeout for this call. Installing and
+    ///     uninstalling wait on an administrator password dialog and a download,
+    ///     so they must not inherit the short default meant for a status read.
     /// - Returns: The trimmed standard output.
     /// - Throws: `ClamshellError` when the CLI is missing, times out or exits non-zero.
-    public func run(_ arguments: [String]) throws -> String {
+    public func run(_ arguments: [String], timeout limit: TimeInterval? = nil) throws -> String {
+        let effective = limit ?? timeout
         guard isInstalled else { throw ClamshellError.cliNotFound(path) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
@@ -150,7 +163,7 @@ public struct ClamshellCommand: Sendable {
             }
         }
 
-        if exitSignal.wait(timeout: .now() + timeout) == .timedOut {
+        if exitSignal.wait(timeout: .now() + effective) == .timedOut {
             process.terminate()
             if exitSignal.wait(timeout: .now() + Self.terminateGrace) == .timedOut {
                 kill(process.processIdentifier, SIGKILL)
@@ -160,7 +173,7 @@ public struct ClamshellCommand: Sendable {
             // Whatever the child printed before hanging is the whole point of
             // draining the pipes, so keep it in the timeout detail.
             let partial = Self.excerpt(captures[1].text)
-            let base = "timed out after \(Int(timeout))s"
+            let base = "timed out after \(Int(effective))s"
             throw ClamshellError.commandFailed(
                 command: joined(arguments),
                 detail: partial.isEmpty ? base : "\(base): \(partial)"
@@ -211,39 +224,6 @@ public struct ClamshellCommand: Sendable {
     /// shows the state reported by `status`.
     public func reconcile() throws {
         _ = try run(["reconcile"])
-    }
-
-    /// Check for a newer release without installing anything.
-    ///
-    /// The CLI throttles the request to once a day unless `force` is set, so a
-    /// periodic call is cheap. A failed check is not an error: the decoded
-    /// status carries the reason and the rest of the app keeps working.
-    ///
-    /// - Parameter force: Bypass the throttle and query the network now.
-    /// - Returns: The decoded update status.
-    /// - Throws: `ClamshellError` when the CLI is missing or returns unusable output.
-    public func updateStatus(force: Bool = false) throws -> UpdateStatus {
-        var arguments = ["update", "--json"]
-        if force {
-            arguments.append("--force")
-        }
-        let output = try run(arguments)
-        guard let data = output.data(using: .utf8) else {
-            throw ClamshellError.commandFailed(command: "update", detail: "unreadable output")
-        }
-        return try JSONDecoder().decode(UpdateStatus.self, from: data)
-    }
-
-    /// Install the release the last check found.
-    ///
-    /// The CLI downloads the installer, verifies its checksum and asks for one
-    /// administrator approval. This is the only call that changes the system, so
-    /// the app only makes it after an explicit user confirmation.
-    ///
-    /// - Returns: The textual confirmation printed by the CLI.
-    /// - Throws: `ClamshellError` when the download, verification or install fails.
-    public func installUpdate() throws -> String {
-        try run(["update", "--install"])
     }
 
     /// Disable sleep, optionally scheduling automatic restore triggers.
@@ -320,18 +300,6 @@ public struct ClamshellCommand: Sendable {
     /// Delegates to the CLI, which keeps this app off `pmset` directly.
     public func darkenNow() throws {
         _ = try run(["darken"])
-    }
-
-    /// Remove the helper, sudoers rule, launcher and installed sources.
-    ///
-    /// This is the one destructive call the app makes, so it only runs after an
-    /// explicit confirmation. It needs one administrator approval, which the CLI
-    /// raises itself through its own GUI prompt.
-    ///
-    /// - Returns: The textual confirmation printed by the CLI.
-    /// - Throws: `ClamshellError` when the CLI is missing or the removal fails.
-    public func uninstall() throws -> String {
-        try run(["uninstall"])
     }
 
     private func joined(_ arguments: [String]) -> String {

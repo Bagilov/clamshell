@@ -71,6 +71,18 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the tag is on main
+        run: |
+          set -euo pipefail
+          # A tag can point at any commit, including one on a feature branch.
+          # Only a commit that is already on main may be published, so a release
+          # can never ship code that was never merged.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "$GITHUB_SHA is not on main; refusing to publish" >&2
+            exit 1
+          fi
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,3 +97,19 @@ jobs:
           \`$(basename "${{ steps.package.outputs.pkg }}")\` (sha256 \`${{ steps.package.outputs.digest }}\`) installs the CLI, the root-owned helper with its narrow sudoers rule, and the menu bar app.
 
           See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) for details."
+
+      - name: Verify the published asset digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The digest in the notes is what `clamshell update` compares against,
+          # so read it back from the published asset instead of trusting the
+          # value computed before the upload.
+          published="$(gh release view "$GITHUB_REF_NAME" --json assets \
+            --jq '.assets[0].digest' | sed 's/^sha256://')"
+          expected="${{ steps.package.outputs.digest }}"
+          if [[ -z "$published" || "$published" != "$expected" ]]; then
+            echo "published digest '$published' does not match built '$expected'" >&2
+            exit 1
+          fi

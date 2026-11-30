@@ -101,9 +101,10 @@ if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" ]]; then
     visudo -cf "$RULE" || { rm -f "$RULE"; exit 1; }
 fi
 
-# The helper writes this log; pre-create it so the first run needs no extra
-# privileges.
-: > "$LOG"
+# The helper writes this log; create it if it is missing so the first run needs
+# no extra privileges. An existing log is left alone: truncating it on every
+# upgrade would erase exactly the history someone reads after a failed restore.
+[[ -e "$LOG" ]] || : > "$LOG"
 chmod 644 "$LOG"
 exit 0
 SH

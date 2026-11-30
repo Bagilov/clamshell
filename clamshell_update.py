@@ -19,6 +19,7 @@ machine still sees the last known state.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,7 +127,7 @@ def check_for_update(
         raise ClamshellError(str(error)) from error
     cached = read_cache()
     if not force and cached is not None:
-        age = moment - cached.get("checkedAt", 0)
+        age = moment - _checked_at(cached, moment)
         if 0 <= age < CHECK_INTERVAL:
             return _info_from_cache(cached, current, moment)
     try:
@@ -248,20 +249,34 @@ def write_cache(candidates: list[dict], moment: int, current: str) -> None:
     """Persist the reduced candidates and the time of the check.
 
     Writing never raises: a cache that cannot be written only costs an extra
-    network check, and must not fail the command the user asked for.
+    network check, and must not fail the command the user asked for. The file is
+    written to a sibling temporary name and moved into place, so an interrupted
+    write cannot leave a half-written cache that the next check cannot read.
     """
     payload = {"checkedAt": moment, "current": current, "candidates": candidates}
     try:
         CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_PATH.write_text(json.dumps(payload))
+        temporary = CACHE_PATH.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload))
+        os.replace(temporary, CACHE_PATH)
     except OSError:
         pass
+
+
+def _checked_at(cached: dict, fallback: int) -> int:
+    """Return the cache's ``checkedAt`` as an int, falling back when it is not one.
+
+    A hand-edited or foreign cache must not turn a throttle check into a
+    ``TypeError``: this function is on a path that promises never to raise.
+    """
+    raw = cached.get("checkedAt")
+    return raw if isinstance(raw, int) else fallback
 
 
 def _info_from_cache(cached: dict, current: str, moment: int) -> UpdateInfo:
     """Build an :class:`UpdateInfo` from a cached payload."""
     candidates = cached.get("candidates") or []
-    checked_at = int(cached.get("checkedAt") or moment)
+    checked_at = _checked_at(cached, moment)
     if not isinstance(candidates, list):
         candidates = []
     return _info_from_releases(candidates, current, checked_at, from_cache=True)

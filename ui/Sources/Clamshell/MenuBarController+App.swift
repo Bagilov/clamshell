@@ -48,8 +48,13 @@ extension MenuBarController {
     /// Uninstalling deletes the root-owned helper, the sudoers rule and the CLI,
     /// so it always goes through an explicit confirmation that names what is
     /// removed. The app bundle itself is left in place, and the alert says how to
-    /// remove it. The login item is dropped first, so it cannot relaunch an app
-    /// whose command line no longer exists.
+    /// remove it.
+    ///
+    /// The order matters: the CLI restores sleep and removes the privileged
+    /// files, and it can be cancelled at the administrator prompt. The login item
+    /// is therefore dropped only after the removal succeeded — dropping it first
+    /// would silently disable launch-at-login for an installation that is still
+    /// there.
     @objc func uninstall() {
         guard command.isInstalled else {
             Prompt.invalid(
@@ -65,7 +70,6 @@ extension MenuBarController {
         renderBusy()
         Task { @MainActor in
             defer { isWorking = false }
-            try? self.loginItemService.setEnabled(false)
             do {
                 _ = try await Task.detached(priority: .utility) {
                     try self.command.uninstall()
@@ -75,6 +79,11 @@ extension MenuBarController {
                 await refreshStatus()
                 render()
                 return
+            }
+            do {
+                try loginItemService.setEnabled(false)
+            } catch {
+                Prompt.failure(error)
             }
             await refreshStatus()
             render()

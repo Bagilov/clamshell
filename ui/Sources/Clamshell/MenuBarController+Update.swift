@@ -24,6 +24,17 @@ extension MenuBarController {
     /// Ask for consent, then install the known release and offer a restart.
     @objc func installUpdate() {
         guard let release = updates.availableRelease else { return }
+        guard release.hasDigest else {
+            // The CLI refuses to install without a checksum unless explicitly
+            // allowed, so offering the install here would always fail after the
+            // user had already agreed. Say so up front instead.
+            Prompt.invalid(
+                title: "Cannot Install Automatically",
+                message: "Clamshell \(release.version) has no checksum to verify. "
+                    + "Open the release page and install it by hand if you trust it."
+            )
+            return
+        }
         let message = UpdatePresentation.consentMessage(for: release, current: About.version)
         guard Prompt.confirmUpdate(version: release.version, message: message) else {
             // A cancelled install may be offered again next launch.
@@ -41,8 +52,11 @@ extension MenuBarController {
         Task { @MainActor in
             defer { isWorking = false }
             do {
+                // The version is pinned to what the dialog showed: if a release
+                // appeared in between, the CLI refuses rather than installing
+                // something the user never agreed to.
                 _ = try await Task.detached(priority: .utility) {
-                    try self.command.installUpdate()
+                    try self.command.installUpdate(expectedVersion: release.version)
                 }.value
             } catch {
                 Prompt.failure(error)

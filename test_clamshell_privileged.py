@@ -208,3 +208,17 @@ def test_install_privileged_raises_for_missing_helper(
     monkeypatch.setattr(privileged, "SUPPORT_DIR", tmp_path / "support")
     with pytest.raises(core.ClamshellError, match="missing"):
         privileged.install_privileged(tmp_path / "absent.sh", "rule")
+
+
+def test_uninstall_checks_sleep_before_deleting_the_helper() -> None:
+    """The helper is the tool that can re-enable sleep, so it must outlive a failure.
+
+    If `pmset` did not take effect, the script has to stop while the helper is
+    still installed; deleting it first would leave a Mac that cannot sleep and no
+    way to fix it short of manual root work.
+    """
+    fragment = privileged.uninstall_command()
+    check = fragment.index("pmset -g")
+    remove = fragment.index("rm -f /usr/local/sbin/clamshell-helper")
+    assert check < remove
+    assert "exit 1" in fragment[check:remove]

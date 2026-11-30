@@ -230,3 +230,146 @@ def test_installed_sources_dir_prefers_the_library_layout(
     library.mkdir()
     monkeypatch.setattr(upgrade, "LIB_DIR", library)
     assert upgrade.installed_sources_dir() == library
+
+
+def make_github_release(
+    *, asset_name: str = "Clamshell-9.9.9.pkg", size: int = 0
+) -> Release:
+    """Return a release whose asset URL points at GitHub, as the API reports it."""
+    return Release(
+        version="9.9.9",
+        tag="v9.9.9",
+        name="Clamshell 9.9.9",
+        notes="",
+        prerelease=False,
+        page_url="https://github.com/Bagilov/clamshell/releases/tag/v9.9.9",
+        asset_name=asset_name,
+        asset_url=(
+            "https://github.com/Bagilov/clamshell/releases/download/v9.9.9/"
+            + asset_name
+        ),
+        asset_size=size,
+        digest="sha256:" + "0" * 64,
+    )
+
+
+def test_download_refuses_a_non_github_host(tmp_path: Path) -> None:
+    """The URL comes from a network response; only GitHub over https is usable."""
+    release = make_github_release()
+    object.__setattr__(release, "asset_url", "https://evil.test/Clamshell-9.9.9.pkg")
+    with pytest.raises(core.ClamshellError) as error:
+        upgrade.download_release(release, tmp_path / "pkg")
+    assert "expected https on github.com" in str(error.value)
+
+
+def test_download_refuses_plain_http(tmp_path: Path) -> None:
+    release = make_github_release()
+    object.__setattr__(
+        release, "asset_url", "http://github.com/x/releases/download/v9.9.9/a.pkg"
+    )
+    with pytest.raises(core.ClamshellError):
+        upgrade.download_release(release, tmp_path / "pkg")
+
+
+def test_download_honours_curl_timeout_instead_of_the_cli_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow download must not be killed by run()'s 60 second default."""
+    payload = b"package-bytes"
+    calls: list[dict] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(kwargs)
+        (tmp_path / "pkg").write_bytes(payload)
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return Result()
+
+    monkeypatch.setattr(upgrade, "run", fake_run)
+    release = make_github_release(size=len(payload))
+    upgrade.download_release(release, tmp_path / "pkg")
+    assert calls and calls[0]["timeout"] is None
+
+
+def test_download_reports_a_truncated_transfer_as_a_size_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short body is a truncated download, not a checksum problem."""
+    monkeypatch.setattr(
+        upgrade,
+        "run",
+        lambda *_, **__: __import__("types").SimpleNamespace(
+            returncode=0, stdout="", stderr=""
+        ),
+    )
+    target = tmp_path / "pkg"
+    target.write_bytes(b"short")
+    release = make_github_release(size=999)
+    with pytest.raises(core.ClamshellError) as error:
+        upgrade.download_release(release, target)
+    assert "expected 999" in str(error.value)
+
+
+def test_apply_update_refuses_an_unexpected_asset_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old package under a newer tag is refused before anything runs."""
+    release = make_github_release(asset_name="Clamshell-9.9.9-arm64.pkg")
+
+    def forbidden(*_: object, **__: object) -> None:
+        raise AssertionError("an unexpected asset name must not be installed")
+
+    monkeypatch.setattr(upgrade, "download_release", forbidden)
+    with pytest.raises(core.ClamshellError) as error:
+        upgrade.apply_update(release)
+    assert "expected Clamshell-9.9.9.pkg" in str(error.value)
+
+
+def test_install_package_quotes_the_path_and_rechecks_the_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The root script gets a quoted path and verifies the bytes it will install."""
+    scripts: list[str] = []
+    monkeypatch.setattr(upgrade, "admin_shell", scripts.append)
+    upgrade.install_package(
+        Path("/tmp/a b/Clamshell-9.9.9.pkg"), expected_digest="ab" * 32
+    )
+    assert len(scripts) == 1
+    assert "'/tmp/a b/Clamshell-9.9.9.pkg'" in scripts[0]
+    assert "shasum -a 256 -c" in scripts[0]
+    assert scripts[0].rstrip().endswith("-target /")
+
+
+def test_install_package_without_a_digest_skips_the_recheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts: list[str] = []
+    monkeypatch.setattr(upgrade, "admin_shell", scripts.append)
+    upgrade.install_package(Path("/tmp/Clamshell-9.9.9.pkg"))
+    assert "shasum" not in scripts[0]
+
+
+def test_apply_update_reports_partial_success_when_the_resync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed resync must not look like a failed install."""
+    payload = b"package-bytes"
+    release = make_release(
+        tmp_path, payload, digest="sha256:" + hashlib.sha256(payload).hexdigest()
+    )
+    stub_download(monkeypatch, payload)
+    monkeypatch.setattr(upgrade, "install_package", lambda *_, **__: None)
+
+    def broken() -> bool:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(upgrade, "sync_support_dir", broken)
+    monkeypatch.setattr(upgrade, "restart_watcher", lambda: False)
+
+    result = upgrade.apply_update(release)
+    assert result.installed
+    assert "could not sync" in result.detail

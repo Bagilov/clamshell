@@ -179,3 +179,19 @@ struct ClamshellCommandTests {
         return script
     }
 }
+
+@Suite("ClamshellCommand install arguments")
+struct ClamshellCommandInstallArgumentsTests {
+    @Test("Pins the version the user consented to")
+    func pinsTheConfirmedVersion() {
+        #expect(
+            ClamshellCommand.installArguments(expectedVersion: "0.5.0")
+                == ["update", "--install", "--expect-version", "0.5.0"]
+        )
+    }
+
+    @Test("Omits the pin when no version was confirmed")
+    func omitsThePinWithoutAVersion() {
+        #expect(ClamshellCommand.installArguments(expectedVersion: nil) == ["update", "--install"])
+    }
+}
