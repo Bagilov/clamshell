@@ -56,16 +56,9 @@ mkdir -p "$PAYLOAD/usr/local/lib/clamshell" \
          "$PAYLOAD/Applications" \
          "$SCRIPTS"
 
-install -m 644 \
-    "$REPO_DIR/clamshell_core.py" \
-    "$REPO_DIR/clamshell_battery.py" \
-    "$REPO_DIR/clamshell_cli.py" \
-    "$REPO_DIR/clamshell_privileged.py" \
-    "$REPO_DIR/clamshell_release.py" \
-    "$REPO_DIR/clamshell_update.py" \
-    "$REPO_DIR/clamshell_update_cli.py" \
-    "$REPO_DIR/clamshell_upgrade.py" \
-    "$PAYLOAD/usr/local/lib/clamshell/"
+# Every module the CLI imports is staged by glob: a hand-written list silently
+# shipped a broken 0.6.0 payload when three new modules were forgotten.
+install -m 644 "$REPO_DIR"/clamshell_*.py "$PAYLOAD/usr/local/lib/clamshell/"
 install -m 755 "$REPO_DIR/clamshell_timer.sh" "$PAYLOAD/usr/local/lib/clamshell/"
 install -m 755 "$REPO_DIR/clamshell_helper.sh" "$PAYLOAD/usr/local/lib/clamshell/"
 install -m 755 "$REPO_DIR/clamshell_helper.sh" "$PAYLOAD/usr/local/sbin/clamshell-helper"

@@ -45,6 +45,16 @@ jobs:
       - name: Build the package
         run: ./package.sh --unsigned
 
+      - name: Verify the packaged CLI imports
+        run: |
+          set -euo pipefail
+          # The payload must be self-sufficient: import the entry point from the
+          # staged tree with the interpreter the installed launcher will use, so
+          # a module missing from the payload fails the release, not the user.
+          PYTHONPATH=build/payload/usr/local/lib/clamshell \
+            /usr/bin/python3 -c "import clamshell_cli"
+          echo "the staged payload imports cleanly"
+
       - name: Resolve the package and its digest
         id: package
         run: |

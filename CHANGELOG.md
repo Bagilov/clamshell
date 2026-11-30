@@ -10,6 +10,17 @@ releases, and breaking changes are noted explicitly.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-11-30
+
+### Fixed
+
+- **The package stages every module the CLI imports.** The 0.6.0 payload was
+  built from a hand-written file list and missed `clamshell_sleep`,
+  `clamshell_diagnostics` and `clamshell_probe_parse`, so the self-updated CLI
+  died on import until the files were restored by hand. The staging is now a
+  glob, the release workflow imports the entry point from the staged tree
+  before publishing, and a test keeps the payload and the import graph in sync.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
@@ -244,7 +255,8 @@ not yet frozen.
   display toggle and surfaced CLI errors.
 - `--version`, and bundle/version consistency checks.
 
-[Unreleased]: https://github.com/Bagilov/clamshell/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Bagilov/clamshell/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/Bagilov/clamshell/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Bagilov/clamshell/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Bagilov/clamshell/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Bagilov/clamshell/compare/v0.3.0...v0.4.0
