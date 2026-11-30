@@ -10,6 +10,70 @@ releases, and breaking changes are noted explicitly.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
+### Added
+
+- **`clamshell diagnose`.** A read-only, unprivileged snapshot that answers why
+  this Mac will or will not sleep: the `SleepDisabled` flag, who holds power
+  assertions, lid and external-display state, whether the watcher process is
+  actually alive, the session state, log tails, and whether the menu bar app and
+  the terminal exec the same installed copy (or a version-skewed one). Ends with
+  a one-line verdict; `--json` gives the same facts as data.
+- **Sleep after a shut lid.** A session that ends while the lid is closed used to
+  leave the Mac running: the restore is not a lid event, so macOS never re-evaluated
+  it. After a confirmed restore — lid shut and no external display — the CLI and the
+  watcher now run `pmset sleepnow`. Skip it with `clamshell off --no-sleep` or
+  `SLEEP_NOW=0` in the watcher environment; unreadable probes never force sleep.
+
+### Fixed
+
+- **A restore is trusted only when the flag actually clears.** The watcher and
+  `reconcile` treated any helper exit code as success, so a `SleepDisabled` that
+  survived the call silently left the machine unable to sleep. The flag is now
+  re-read after the call, and a lingering one retries within the same attempt
+  budget and notifies on final failure.
+- **A dead watcher is no longer trusted.** Liveness was a substring match on
+  `launchctl list`, which also matched leftover entries with no process; a crashed
+  watcher was skipped by `reconcile` instead of re-armed. The parsed PID decides
+  now, and the last exit status is reported.
+
+- **The session-end notification now actually arrives.** It was posted after
+  `launchctl remove`, which signals the watcher itself, so the last line almost
+  never ran. It is posted before the job removes itself, and a backslash in the
+  text is escaped instead of breaking the AppleScript string.
+- **Installing from the menu bar no longer gets killed after 30 seconds.** The
+  app's short default timeout covered a download and an open administrator
+  password dialog; install and uninstall now allow 15 minutes, and a slow update
+  check is no longer reported as a failure.
+- **A slow download is no longer cut off at 60 seconds.** The transfer is bounded
+  by `curl --max-time` alone instead of also inheriting the CLI's default
+  subprocess timeout.
+- **Uninstalling can no longer leave a Mac that cannot sleep.** The privileged
+  step runs first and stops before deleting anything if sleep is still disabled;
+  the watcher and state are cleared only after it succeeds, and the login item is
+  dropped only after the removal worked.
+- **An update installs the version the user agreed to.** `--expect-version` pins
+  the consented release, the check is always fresh for an install, and a failed
+  check refuses to fall back to a cached release.
+- **Archive names are validated before they reach root.** The installer name must
+  be a bare `Clamshell-<version>.pkg`; the path is shell-quoted, the download is
+  pinned to https on GitHub, the size is checked against the API, and the sha256
+  is re-verified as root immediately before installing.
+- **A failed post-install step no longer reports the whole update as failed.** The
+  package is installed by then, so the result carries a partial-success detail
+  instead of an exception that hides the completed install.
+- `schedule_auto_off` no longer clears the session state before the replacement
+  watcher is registered, so a failed `launchctl submit` cannot strand a session.
+- The update cache is written atomically, and a cache with a non-numeric
+  `checkedAt` no longer breaks a check that promises not to raise.
+- Draft releases are ignored, and a release with several packages prefers the
+  canonical `Clamshell-<version>.pkg` instead of the first one listed.
+- The package postinstall creates the helper log only when it is missing, so an
+  upgrade no longer erases the history of an earlier failed restore.
+- The release workflow only publishes a tag that is on `main`, and verifies the
+  published asset digest after upload.
+
 ## [0.5.0] - 2026-10-30
 
 ### Added
@@ -180,7 +244,8 @@ not yet frozen.
   display toggle and surfaced CLI errors.
 - `--version`, and bundle/version consistency checks.
 
-[Unreleased]: https://github.com/Bagilov/clamshell/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Bagilov/clamshell/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Bagilov/clamshell/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Bagilov/clamshell/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Bagilov/clamshell/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Bagilov/clamshell/compare/v0.2.0...v0.3.0
